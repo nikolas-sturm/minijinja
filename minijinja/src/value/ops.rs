@@ -588,6 +588,10 @@ fn float_div_rem_floor(a: f64, b: f64) -> (f64, f64) {
 }
 
 pub fn rem(lhs: &Value, rhs: &Value) -> Result<Value, Error> {
+    // Python's `%` string formatting (`"%.2f" % x`), as Jinja2 has it.
+    if let (ValueKind::String, Some(fmt)) = (lhs.kind(), lhs.as_str()) {
+        return crate::value::percent::format(fmt, rhs);
+    }
     match coerce(lhs, rhs, true) {
         Some(CoerceResult::I128(a, b)) => match int_div_rem_floor(a, b) {
             Some((_, remainder)) => Ok(int_as_value(remainder)),
