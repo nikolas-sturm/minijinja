@@ -1,0 +1,169 @@
+# Keeps the ks1 branch (upstream release + ks1's commits) on the newest MiniJinja release.
+#
+# - Daily: if upstream has a newer release tag, ks1's commits are cherry-picked onto it.
+#   Clean and tests pass: ks1 moves there and gets the tag <release>-ks1.
+# - A commit that does not apply: Claude ports it onto the release (from its diff, in a
+#   clean tree), the tests run, and the result waits on ks1-next/<release> with an issue
+#   for review. Nothing moves until it is promoted (run this workflow by hand with
+#   promote: ks1-next/<release>).
+#
+# Secrets: KS1_SYNC_TOKEN (fine-grained token for this repo: Contents and Workflows
+# read/write; releases change upstream's workflow files, which GITHUB_TOKEN may not push)
+# and CLAUDE_CODE_OAUTH_TOKEN (from `claude setup-token`).
+name: ks1 sync
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release to move to (empty: the newest)"
+        required: false
+      promote:
+        description: "Promote a reviewed ks1-next/<release> branch to ks1 and tag it"
+        required: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: ks1-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ks1
+          fetch-depth: 0
+          token: ${{ secrets.KS1_SYNC_TOKEN }}
+
+      - name: Set up git
+        run: |
+          git config user.name "ks1-sync"
+          git config user.email "ks1-sync@users.noreply.github.com"
+          git remote add upstream https://github.com/mitsuhiko/minijinja.git
+          git fetch --quiet --tags upstream
+
+      - name: Promote a reviewed branch
+        if: inputs.promote != ''
+        run: |
+          set -eu
+          branch="${{ inputs.promote }}"
+          case "$branch" in ks1-next/*) ;; *) echo "promote takes ks1-next/<release>"; exit 1;; esac
+          git fetch --quiet origin "$branch"
+          release="${branch#ks1-next/}"
+          git push --force-with-lease=ks1:"$(git rev-parse origin/ks1)" origin "origin/$branch:refs/heads/ks1"
+          git tag "$release-ks1" "origin/$branch"
+          git push origin "refs/tags/$release-ks1" ":refs/heads/$branch"
+          echo "ks1 is on $release ($release-ks1)"
+
+      - name: Find a newer release
+        id: find
+        if: inputs.promote == ''
+        run: |
+          set -eu
+          base=$(git describe --tags --abbrev=0 --match '[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD)
+          new="${{ inputs.tag }}"
+          if [ -z "$new" ]; then
+            new=$(git tag -l | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          fi
+          newest=$(printf '%s\n%s\n' "$base" "$new" | sort -V | tail -1)
+          if [ "$new" = "$base" ] || [ "$newest" = "$base" ]; then
+            echo "ks1 is on $base, the newest release"
+            exit 0
+          fi
+          if git ls-remote --exit-code origin "refs/heads/ks1-next/$new" > /dev/null; then
+            echo "ks1-next/$new is waiting for review"
+            exit 0
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "moving ks1 from $base to $new"
+
+      - name: Cherry-pick ks1's commits
+        id: pick
+        if: steps.find.outputs.new != ''
+        run: |
+          set -u
+          base="${{ steps.find.outputs.base }}"
+          new="${{ steps.find.outputs.new }}"
+          git rev-list --reverse "$base..ks1" > /tmp/commits
+          git checkout --quiet -b work "$new"
+          while read -r c; do
+            if ! git cherry-pick "$c" > /dev/null 2>&1; then
+              git cherry-pick --abort
+              if [ -n "$(cat /tmp/port 2>/dev/null)" ]; then
+                echo "a second commit ($c) does not apply either: needs a person"
+                exit 1
+              fi
+              echo "$c" > /tmp/port
+              git show "$c" > /tmp/ks1-change.diff
+              echo "port=$c" >> "$GITHUB_OUTPUT"
+              # The commits after it are picked once it is ported.
+              sed -n "/^$c\$/,\$p" /tmp/commits | tail -n +2 > /tmp/rest
+              exit 0
+            fi
+          done < /tmp/commits
+          echo "all of ks1's commits apply to $new"
+
+      - name: Claude ports the commit
+        if: steps.pick.outputs.port != ''
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          claude_args: |
+            --max-turns 40
+            --permission-mode default
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git diff:*),Bash(git status:*),Bash(cargo build:*),Bash(cargo test:*)"
+          prompt: |
+            This checkout is MiniJinja's release ${{ steps.find.outputs.new }} (a clean tree).
+            /tmp/ks1-change.diff is a commit from the ks1 fork that no longer applies to it.
+
+            Port that change onto this tree: make the same behaviour work here, adapting to
+            how upstream's code looks now. Keep the change as small as the original and keep
+            its new files and tests. Do not change unrelated code.
+
+            Then run `cargo test -p minijinja` until it passes, including the commit's own
+            tests. Do not commit, push, or create branches; the workflow does that. Finish
+            with a short summary of what you had to adapt and why.
+
+      - name: Commit the port and the rest
+        if: steps.pick.outputs.port != ''
+        run: |
+          set -eu
+          git add -A
+          git commit --quiet -C "${{ steps.pick.outputs.port }}"
+          while read -r c; do git cherry-pick "$c"; done < /tmp/rest
+
+      - name: Test
+        if: steps.find.outputs.new != ''
+        run: cargo test -p minijinja
+
+      - name: Publish
+        if: steps.find.outputs.new != ''
+        run: |
+          set -eu
+          new="${{ steps.find.outputs.new }}"
+          if [ -z "${{ steps.pick.outputs.port }}" ]; then
+            git push --force-with-lease=ks1:"$(git rev-parse origin/ks1)" origin work:refs/heads/ks1
+            git tag "$new-ks1" work
+            git push origin "refs/tags/$new-ks1"
+            echo "ks1 is on $new ($new-ks1)"
+          else
+            git push origin "work:refs/heads/ks1-next/$new"
+            {
+              echo "ks1's commit ${{ steps.pick.outputs.port }} did not apply to $new. Claude ported it and the tests pass on \`ks1-next/$new\`."
+              echo
+              echo "Diff against the release: https://github.com/${{ github.repository }}/compare/$new...ks1-next/$new"
+              echo
+              echo "When it looks right, run the **ks1 sync** workflow with promote: \`ks1-next/$new\`."
+            } > /tmp/issue.md
+            gh issue create --title "ks1: review the port to $new" --body-file /tmp/issue.md
+          fi
